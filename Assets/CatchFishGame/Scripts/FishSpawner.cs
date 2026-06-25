@@ -1,22 +1,29 @@
 using System.Collections;
 using UnityEngine;
 
-// [SerializeField] 字段由 Unity Inspector 赋值,编译期 CS0649(字段未赋值)为误报,禁用。
 #pragma warning disable CS0649
 
 namespace CatchFish
 {
-    // 周期性在屏幕左右边缘生成鱼群,让鱼游向屏幕中间。
-    // 生成位置根据正交相机的视口自动计算,无需手动摆放生成点。
     public class FishSpawner : MonoBehaviour
     {
-        [Header("鱼预制体(随机选一种)")]
+        [Header("Fish Prefabs")]
         [SerializeField] GameObject[] _fishPrefabs;
 
-        [Header("生成节奏")]
-        [SerializeField] float _spawnInterval = 1.5f;  // 每批之间的间隔(秒)
-        [SerializeField] int _batchMin = 1;            // 每批最少条数
-        [SerializeField] int _batchMax = 3;            // 每批最多条数
+        [Header("Spawn Timing")]
+        [SerializeField] float _spawnInterval = 1.5f;
+        [SerializeField] int _batchMin = 1;
+        [SerializeField] int _batchMax = 3;
+
+        [Header("Movement Randomness")]
+        [SerializeField] float _verticalDriftMin = -0.38f;
+        [SerializeField] float _verticalDriftMax = 0.38f;
+        [SerializeField] float _spawnOutsideMargin = 0.65f;
+        [SerializeField] float _batchScatter = 0.55f;
+        [SerializeField] float _targetScatter = 1.8f;
+        [SerializeField] float _slowFishSpeed = 0.85f;
+        [SerializeField] float _fastFishSpeed = 1.65f;
+        [SerializeField] float _speedRandomness = 0.18f;
 
         Camera _cam;
         float _halfWidth;
@@ -24,7 +31,7 @@ namespace CatchFish
 
         void Start()
         {
-            _cam = Camera.main;   // 缓存引用(2021.3 中 Camera.main 有性能提示,缓存一次即可)
+            _cam = Camera.main;
             _halfHeight = _cam.orthographicSize;
             _halfWidth = _halfHeight * _cam.aspect;
 
@@ -44,22 +51,63 @@ namespace CatchFish
         {
             if (_fishPrefabs == null || _fishPrefabs.Length == 0) return;
 
-            // 随机从左/右边缘出生,朝屏幕内游
-            bool fromLeft = Random.value < 0.5f;
-            int dir = fromLeft ? 1 : -1;
-            float xEdge = fromLeft ? -_halfWidth : _halfWidth;
-
-            var prefab = _fishPrefabs[Random.Range(0, _fishPrefabs.Length)];
             int count = Random.Range(_batchMin, _batchMax + 1);
+            int side = Random.Range(0, 4);
+            Vector3 batchCenter = GetSpawnPosition(side);
+            Vector3 targetCenter = GetTargetPosition(side);
 
             for (int i = 0; i < count; i++)
             {
-                float y = Random.Range(-_halfHeight * 0.85f, _halfHeight * 0.85f);
-                float jitter = Random.Range(-0.5f, 0.5f);
-                var pos = new Vector3(xEdge + jitter, y, 0f);
+                var prefab = _fishPrefabs[Random.Range(0, _fishPrefabs.Length)];
+                Vector3 position = batchCenter + new Vector3(Random.Range(-_batchScatter, _batchScatter), Random.Range(-_batchScatter, _batchScatter), 0f);
+                Vector3 target = targetCenter + new Vector3(Random.Range(-_targetScatter, _targetScatter), Random.Range(-_targetScatter, _targetScatter), 0f);
+                Vector2 swimDirection = target - position;
 
-                var fish = Instantiate(prefab, pos, Quaternion.identity);
-                fish.GetComponent<Fish>()?.SetDirection(dir);
+                var fishObject = Instantiate(prefab, position, Quaternion.identity);
+                var fish = fishObject.GetComponent<Fish>();
+                if (fish != null)
+                {
+                    fish.SetSwimDirection(swimDirection);
+                    fish.SetMoveSpeed(GetSpawnSpeed(fish));
+                }
+            }
+        }
+
+        float GetSpawnSpeed(Fish fish)
+        {
+            float sizeSpeedFactor = Mathf.Clamp01(fish.CatchRate);
+            float speed = Mathf.Lerp(_slowFishSpeed, _fastFishSpeed, sizeSpeedFactor);
+            speed *= Random.Range(1f - _speedRandomness, 1f + _speedRandomness);
+            return Mathf.Clamp(speed, _slowFishSpeed, _fastFishSpeed);
+        }
+
+        Vector3 GetSpawnPosition(int side)
+        {
+            switch (side)
+            {
+                case 0:
+                    return new Vector3(-_halfWidth - _spawnOutsideMargin, Random.Range(-_halfHeight * 0.85f, _halfHeight * 0.85f), 0f);
+                case 1:
+                    return new Vector3(_halfWidth + _spawnOutsideMargin, Random.Range(-_halfHeight * 0.85f, _halfHeight * 0.85f), 0f);
+                case 2:
+                    return new Vector3(Random.Range(-_halfWidth * 0.85f, _halfWidth * 0.85f), _halfHeight + _spawnOutsideMargin, 0f);
+                default:
+                    return new Vector3(Random.Range(-_halfWidth * 0.85f, _halfWidth * 0.85f), -_halfHeight - _spawnOutsideMargin, 0f);
+            }
+        }
+
+        Vector3 GetTargetPosition(int spawnSide)
+        {
+            switch (spawnSide)
+            {
+                case 0:
+                    return new Vector3(Random.Range(0f, _halfWidth * 0.75f), Random.Range(-_halfHeight * 0.75f, _halfHeight * 0.75f), 0f);
+                case 1:
+                    return new Vector3(Random.Range(-_halfWidth * 0.75f, 0f), Random.Range(-_halfHeight * 0.75f, _halfHeight * 0.75f), 0f);
+                case 2:
+                    return new Vector3(Random.Range(-_halfWidth * 0.75f, _halfWidth * 0.75f), Random.Range(-_halfHeight * 0.75f, 0f), 0f);
+                default:
+                    return new Vector3(Random.Range(-_halfWidth * 0.75f, _halfWidth * 0.75f), Random.Range(0f, _halfHeight * 0.75f), 0f);
             }
         }
     }

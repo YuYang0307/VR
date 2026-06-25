@@ -19,6 +19,12 @@ namespace CatchFish
 
         [Header("握拳判定")]
         [SerializeField] float _fistThreshold = 1.8f;  // ratio < 此值视为握拳(张开≈2.5,握拳≈1.5)
+        [SerializeField] float _pinchThreshold = 0.55f;
+        [SerializeField] float _pinchReadyThreshold = 1.55f;
+        [SerializeField] float _fingerExtendedThreshold = 1.25f;
+        [SerializeField] float _foldedFingerThreshold = 1.9f;
+        [SerializeField] float _pinchExitThreshold = 0.72f;
+        [SerializeField] int _pinchStableFramesRequired = 3;
         [SerializeField] float _smoothing = 0.3f;      // 低通滤波强度(0~1,越大越跟手)
         [SerializeField] float _minPalmWidth = 0.05f;   // 手掌宽度(归一化 0~1)低于此值视为"没有手"
         [SerializeField] float _fistCooldown = 0.4f;    // 握拳触发后冷却(秒),防止抖动连续抓
@@ -34,7 +40,10 @@ namespace CatchFish
         float _ratio;
         bool _ratioInited;
         bool _prevFist;
+        bool _prevPinch;
         float _cooldownTimer;
+        int _invalidFrames;
+        int _pinchCandidateFrames;
 
         // —— 对外暴露 ——
         public bool HandDetected { get; private set; }             // 当前是否检测到手
@@ -48,18 +57,60 @@ namespace CatchFish
             return new Vector2((1f - tx) * 0.5f, (ty + 1f) * 0.5f);
         }
         public bool IsFist { get; private set; }                    // 当前是否握拳
+        public bool IsPinch { get; private set; }
+        public bool IsNetBagPose { get; private set; }
         public System.Action OnFistTriggered;                       // 从张开→握拳的瞬间触发一次
+        public System.Action OnPinchTriggered;
         internal HandPipeline Pipeline => _pipeline;                // 供 HandDebugView 复用(internal:HandPipeline 类型本身非 public)
+
+        static bool IsValidPoint(Vector3 p)
+        {
+            if (float.IsNaN(p.x) || float.IsNaN(p.y) || float.IsInfinity(p.x) || float.IsInfinity(p.y))
+                return false;
+            return Mathf.Abs(p.x) <= 2f && Mathf.Abs(p.y) <= 2f;
+        }
+
+        void MarkInvalidKeypoints(string reason)
+        {
+            _invalidFrames++;
+            HandDetected = false;
+            IsFist = false;
+            IsPinch = false;
+            IsNetBagPose = false;
+            _prevFist = false;
+            _prevPinch = false;
+            _pinchCandidateFrames = 0;
+            HandPosition = new Vector2(0.5f, 0.5f);
+            if (_debugLog && Time.frameCount % 30 == 0)
+                Debug.Log($"[Gesture] invalid keypoints ({reason}); resetting pipeline soon ({_invalidFrames})");
+            if (_invalidFrames >= 10) ResetPipeline();
+        }
 
         void Start()
         {
-            _pipeline = new HandPipeline(_resources);
-            _pipeline.UseAsyncReadback = true;
+            if (_debugLog)
+            {
+                var devices = WebCamTexture.devices;
+                var names = System.Array.ConvertAll(devices, d => d.name);
+                Debug.Log("[Gesture] Unity webcam devices: " +
+                          (names.Length == 0 ? "(none)" : string.Join(", ", names)));
+            }
+
+            ResetPipeline();
         }
 
         void OnDestroy()
         {
             _pipeline?.Dispose();
+        }
+
+        void ResetPipeline()
+        {
+            _pipeline?.Dispose();
+            _pipeline = new HandPipeline(_resources);
+            _pipeline.UseAsyncReadback = true;
+            _invalidFrames = 0;
+            _ratioInited = false;
         }
 
         void LateUpdate()
@@ -77,11 +128,25 @@ namespace CatchFish
 
             // 1. 跑识别
             _pipeline.ProcessImage(_source.Texture);
+            if (_debugLog && Time.frameCount % 120 == 0 && _source.Texture != null)
+                Debug.Log($"[Gesture] source texture: {_source.Texture.width}x{_source.Texture.height}");
 
             // 关键点:手腕0、食指根5、小指根17、四指尖 8/12/16/20
             var wrist  = _pipeline.GetKeyPoint(0);
+            var thumb4 = _pipeline.GetKeyPoint(4);
             var index1 = _pipeline.GetKeyPoint(5);
+            var index4 = _pipeline.GetKeyPoint(8);
+            var middle4 = _pipeline.GetKeyPoint(12);
+            var ring4 = _pipeline.GetKeyPoint(16);
             var pinky1 = _pipeline.GetKeyPoint(17);
+            var pinky4 = _pipeline.GetKeyPoint(20);
+
+            if (!IsValidPoint(wrist) || !IsValidPoint(thumb4) || !IsValidPoint(index1) || !IsValidPoint(index4) || !IsValidPoint(middle4) || !IsValidPoint(ring4) || !IsValidPoint(pinky1) || !IsValidPoint(pinky4))
+            {
+                MarkInvalidKeypoints("root");
+                return;
+            }
+            _invalidFrames = 0;
 
             // 2. 用手掌宽度判断"有没有手"
             float palmWidth = Vector3.Distance(index1, pinky1);
@@ -94,7 +159,11 @@ namespace CatchFish
             if (!HandDetected)
             {
                 IsFist = false;
+                IsPinch = false;
+                IsNetBagPose = false;
                 _prevFist = false;
+                _prevPinch = false;
+                _pinchCandidateFrames = 0;
                 if (_debugLog && Time.frameCount % 30 == 0)
                     Debug.Log($"[Gesture] 未检测到手 → palmWidth={palmWidth:F1}(阈值{_minPalmWidth});把手靠近、正对镜头");
                 return;
@@ -108,9 +177,9 @@ namespace CatchFish
             // 4. 握拳比值 = 四指尖到手腕的平均距离 / 手掌宽度(张开时大、握拳时小)
             float sum = 0f;
             sum += Vector3.Distance(_pipeline.GetKeyPoint(8),  wrist);
-            sum += Vector3.Distance(_pipeline.GetKeyPoint(12), wrist);
-            sum += Vector3.Distance(_pipeline.GetKeyPoint(16), wrist);
-            sum += Vector3.Distance(_pipeline.GetKeyPoint(20), wrist);
+            sum += Vector3.Distance(middle4, wrist);
+            sum += Vector3.Distance(ring4, wrist);
+            sum += Vector3.Distance(pinky4, wrist);
             float rawRatio = (sum * 0.25f) / palmWidth;
 
             // 低通滤波(首帧直接赋值,避免启动时误判握拳)
@@ -118,6 +187,26 @@ namespace CatchFish
             else _ratio = Mathf.Lerp(_ratio, rawRatio, _smoothing);
 
             IsFist = _ratio < _fistThreshold;
+            float pinchRatio = Vector3.Distance(thumb4, index4) / palmWidth;
+            float indexRatio = Vector3.Distance(index4, wrist) / palmWidth;
+            float thumbRatio = Vector3.Distance(thumb4, wrist) / palmWidth;
+            float otherFingersRatio = (Vector3.Distance(middle4, wrist) + Vector3.Distance(ring4, wrist) + Vector3.Distance(pinky4, wrist)) / (3f * palmWidth);
+            bool indexUp = indexRatio > _fingerExtendedThreshold;
+            bool thumbUp = thumbRatio > 0.65f;
+            bool otherFingersNotFullyOpen = otherFingersRatio < _foldedFingerThreshold;
+            IsNetBagPose = !IsFist && indexUp && thumbUp && otherFingersNotFullyOpen && pinchRatio < _pinchReadyThreshold;
+            bool wasPinch = IsPinch;
+            bool pinchCandidate = !IsFist && pinchRatio < (wasPinch ? _pinchExitThreshold : _pinchThreshold);
+            if (pinchCandidate)
+            {
+                if (!wasPinch) _pinchCandidateFrames++;
+                IsPinch = wasPinch || _pinchCandidateFrames >= _pinchStableFramesRequired;
+            }
+            else
+            {
+                _pinchCandidateFrames = 0;
+                IsPinch = false;
+            }
 
             // 5. 握拳瞬间(张开→握拳)触发一次,冷却期内不重复触发(防抖动)
             if (IsFist && !_prevFist && _cooldownTimer <= 0)
@@ -125,10 +214,16 @@ namespace CatchFish
                 OnFistTriggered?.Invoke();
                 _cooldownTimer = _fistCooldown;
             }
+            if (IsPinch && !_prevPinch && _cooldownTimer <= 0)
+            {
+                OnPinchTriggered?.Invoke();
+                _cooldownTimer = _fistCooldown;
+            }
             _prevFist = IsFist;
+            _prevPinch = IsPinch;
 
             if (_debugLog && Time.frameCount % 30 == 0)
-                Debug.Log($"[Gesture] hand=True pos=({HandPosition.x:F2},{HandPosition.y:F2}) ratio={_ratio:F2} fist={IsFist}");
+                Debug.Log($"[Gesture] hand=True pos=({HandPosition.x:F2},{HandPosition.y:F2}) ratio={_ratio:F2} pinch={pinchRatio:F2} fist={IsFist} netbag={IsPinch}");
         }
     }
 }
